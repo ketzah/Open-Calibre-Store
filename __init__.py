@@ -13,11 +13,11 @@ class OpenCalibreStore(StoreBase):
 
     author = "ketzah"
 
-    version = (1, 2, 5)
+    version = (1, 3, 0)
 
     actual_plugin = "{}.store:OpenCalibreStore".format(__name__)
 
-    minimum_calibre_version = (9, 14, 0)
+    minimum_calibre_version = (9, 0, 0)
 
     def is_customizable(self):
         return True

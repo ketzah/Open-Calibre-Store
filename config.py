@@ -21,8 +21,9 @@ from qt.core import (
     pyqtSignal
 )
 
-import urllib.request
 from calibre.utils.config import JSONConfig
+
+from .network import open_with_auth, describe_error
 
 
 CONFIG = JSONConfig(
@@ -41,7 +42,7 @@ class ConnectionTestWorker(QThread):
     Runs one or more OPDS connectivity checks on a background
     thread so the Customize dialog never blocks the UI.
 
-    targets: list of (host, port, https) tuples.
+    targets: list of (host, port, https, username, password) tuples.
     Emits result_ready(index, ok, message) as each target
     finishes, in the same order as `targets`. The built-in
     QThread.finished signal fires once all targets are done
@@ -59,29 +60,28 @@ class ConnectionTestWorker(QThread):
 
     def run(self):
 
-        for index, (host, port, https) in enumerate(self.targets):
+        for index, target in enumerate(self.targets):
 
             if self.isInterruptionRequested():
                 break
 
-            ok, message = self._test(host, port, https)
+            ok, message = self._test(*target)
             self.result_ready.emit(index, ok, message)
 
-    def _test(self, host, port, https):
+    def _test(self, host, port, https, username=None, password=None):
 
         protocol = "https" if https else "http"
         url = f"{protocol}://{host}:{port}/opds"
 
         try:
 
-            request = urllib.request.Request(
+            with open_with_auth(
                 url,
-                headers={
-                    "User-Agent": "Calibre Open Calibre Store Test"
-                }
-            )
-
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                username,
+                password,
+                self.timeout,
+                {"User-Agent": "Calibre Open Calibre Store Test"}
+            ) as response:
 
                 content_type = response.headers.get("Content-Type", "")
 
@@ -92,7 +92,7 @@ class ConnectionTestWorker(QThread):
 
         except Exception as err:
 
-            return False, str(err)
+            return False, describe_error(err, bool(username))
 
 
 class ConfigWidget(QWidget):
@@ -171,12 +171,33 @@ class ConfigWidget(QWidget):
 
         layout.addLayout(form)
 
+        # Optional login, for password-protected servers. Used by
+        # Add Server and Test Server, and by "Set Login for
+        # Selected" to update servers already in the list.
+        login_row = QHBoxLayout()
+
+        self.username = QLineEdit()
+        self.username.setPlaceholderText(
+            "Username (only if the server needs a login)"
+        )
+
+        self.password = QLineEdit()
+        self.password.setPlaceholderText("Password")
+        self.password.setEchoMode(QLineEdit.Password)
+
+        login_row.addWidget(self.username)
+        login_row.addWidget(self.password)
+
+        layout.addLayout(login_row)
+
         buttons = QHBoxLayout()
 
         self.add_btn = QPushButton("Add Server")
         self.test_btn = QPushButton("Test Server")
         self.remove_btn = QPushButton("Remove Selected")
+        self.set_login_btn = QPushButton("Set Login for Selected")
 
+        self.set_login_btn.clicked.connect(self.set_login_for_selected)
         self.add_btn.clicked.connect(self.add_server)
         self.test_btn.clicked.connect(self.test_server)
         self.remove_btn.clicked.connect(self.remove_server)
@@ -184,6 +205,7 @@ class ConfigWidget(QWidget):
         buttons.addWidget(self.add_btn)
         buttons.addWidget(self.test_btn)
         buttons.addWidget(self.remove_btn)
+        buttons.addWidget(self.set_login_btn)
 
         layout.addLayout(buttons)
 
@@ -197,7 +219,8 @@ class ConfigWidget(QWidget):
                 "\u2014 lines starting with # are ignored. "
                 "Append |LibraryID,LibraryID to set one or "
                 "more library IDs for that server; default "
-                "is calibre-library):"
+                "is calibre-library. For a password-protected "
+                "server use user:password@host:port):"
             )
         )
 
@@ -206,7 +229,8 @@ class ConfigWidget(QWidget):
             "192.168.1.10:8080\n"
             "192.168.1.11\n"
             "https://calibre.example.com:8081\n"
-            "192.168.1.12:8080|Fiction,Nonfiction"
+            "192.168.1.12:8080|Fiction,Nonfiction\n"
+            "admin:secret@192.168.1.13:8083"
         )
         self.bulk_input.setMaximumHeight(100)
         layout.addWidget(self.bulk_input)
@@ -224,6 +248,7 @@ class ConfigWidget(QWidget):
             self.add_btn,
             self.test_btn,
             self.remove_btn,
+            self.set_login_btn,
             self.retest_selected_btn,
             self.retest_all_btn,
             self.remove_inaccessible_btn,
@@ -273,6 +298,9 @@ class ConfigWidget(QWidget):
 
         if libraries:
             name += "  [" + ", ".join(libraries) + "]"
+
+        if server.get("username"):
+            name += "  (login: " + server["username"] + ")"
 
         return name
 
@@ -343,7 +371,13 @@ class ConfigWidget(QWidget):
 
         self._worker = ConnectionTestWorker(
             [
-                (t["host"], t["port"], t.get("https", False))
+                (
+                    t["host"],
+                    t["port"],
+                    t.get("https", False),
+                    t.get("username"),
+                    t.get("password")
+                )
                 for t in targets
             ]
         )
@@ -409,10 +443,18 @@ class ConfigWidget(QWidget):
             )
         }
 
+        username = self.username.text().strip()
+
+        if username:
+            server["username"] = username
+            server["password"] = self.password.text()
+
         self.servers.append(server)
         self.refresh_list()
         self.host.clear()
         self.library.clear()
+        self.username.clear()
+        self.password.clear()
 
     def test_server(self):
 
@@ -430,6 +472,12 @@ class ConfigWidget(QWidget):
             return
 
         target = {"host": host, "port": port, "https": False}
+
+        username = self.username.text().strip()
+
+        if username:
+            target["username"] = username
+            target["password"] = self.password.text()
 
         def finished(results):
 
@@ -460,6 +508,50 @@ class ConfigWidget(QWidget):
                 )
 
         self._run_tests([target], finished)
+
+    def set_login_for_selected(self):
+
+        rows = sorted(set(
+            index.row() for index in self.list.selectedIndexes()
+        ))
+
+        if not rows:
+
+            QMessageBox.information(
+                self,
+                "No Selection",
+                "Select one or more servers in the list first."
+            )
+
+            return
+
+        username = self.username.text().strip()
+
+        for row in rows:
+
+            server = self.servers[row]
+
+            if username:
+                server["username"] = username
+                server["password"] = self.password.text()
+            else:
+                # Blank username clears any saved login.
+                server.pop("username", None)
+                server.pop("password", None)
+
+        self.refresh_list()
+        self.username.clear()
+        self.password.clear()
+
+        QMessageBox.information(
+            self,
+            "Login Updated",
+            (
+                f"{'Saved' if username else 'Cleared'} the login for "
+                f"{len(rows)} server(s). Use Retest Selected to "
+                "check it."
+            )
+        )
 
     def remove_server(self):
 
@@ -493,16 +585,17 @@ class ConfigWidget(QWidget):
                 key = (server.get("host"), server.get("port"))
                 self.server_status[key] = ok
 
-                display_results.append((self.display_name(server), ok))
+                display_results.append((self.display_name(server), ok, _msg))
 
             self.refresh_list()
 
-            reachable = sum(1 for _, ok in display_results if ok)
+            reachable = sum(1 for _, ok, _m in display_results if ok)
             unreachable = len(display_results) - reachable
 
             summary = "\n".join(
                 f"{'OK ' if ok else 'FAIL'}  {name}"
-                for name, ok in display_results
+                + ("" if ok else f"  ({msg})")
+                for name, ok, msg in display_results
             )
 
             QMessageBox.information(
@@ -566,7 +659,9 @@ class ConfigWidget(QWidget):
             (
                 f"This will test all {len(self.servers)} configured "
                 "server(s) and permanently remove any that fail to "
-                "respond.\n\nContinue?"
+                "respond. Servers that need a login you haven't "
+                "entered (or that rejected it) also count as "
+                "inaccessible.\n\nContinue?"
             ),
             QMessageBox.Yes | QMessageBox.No
         )
@@ -641,6 +736,22 @@ class ConfigWidget(QWidget):
             scheme, line = line.split("://", 1)
             https = scheme.strip().lower() == "https"
 
+        # Optional "user:password@" prefix. Split on the LAST "@"
+        # so passwords containing "@" still work.
+        username = None
+        password = ""
+
+        if "@" in line:
+
+            credentials, line = line.rsplit("@", 1)
+
+            if ":" in credentials:
+                username, password = credentials.split(":", 1)
+            else:
+                username = credentials
+
+            username = username.strip() or None
+
         # Drop any trailing path, e.g. "host:8080/opds"
         line = line.split("/", 1)[0]
 
@@ -664,13 +775,19 @@ class ConfigWidget(QWidget):
         if not host:
             return None
 
-        return {
+        server = {
             "host": host,
             "port": port,
             "https": https,
             "enabled": True,
             "libraries": libraries
         }
+
+        if username:
+            server["username"] = username
+            server["password"] = password
+
+        return server
 
     def bulk_add_and_test(self):
 
@@ -724,17 +841,18 @@ class ConfigWidget(QWidget):
                 key = (server["host"], server["port"])
                 self.server_status[key] = ok
 
-                display_results.append((self.display_name(server), ok))
+                display_results.append((self.display_name(server), ok, _msg))
 
             self.refresh_list()
             self.bulk_input.clear()
 
-            reachable = sum(1 for _, ok in display_results if ok)
+            reachable = sum(1 for _, ok, _m in display_results if ok)
             unreachable = len(display_results) - reachable
 
             summary = "\n".join(
                 f"{'OK ' if ok else 'FAIL'}  {name}"
-                for name, ok in display_results
+                + ("" if ok else f"  ({msg})")
+                for name, ok, msg in display_results
             )
 
             extra = ""

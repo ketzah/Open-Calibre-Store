@@ -7,7 +7,8 @@ Calibre servers from inside Calibre.
 
 - Search multiple Open Calibre servers, each with one or more libraries
 - Works with LAN libraries, IP addresses, and hostnames
-- HTTP and HTTPS support, with basic authentication
+- HTTP and HTTPS support
+- Login support for password-protected servers (Basic and Digest)
 - OPDS feed parsing
 - Duplicate result filtering
 - Free book downloads through Calibre
@@ -36,17 +37,43 @@ Library ID(s) field blank to use Calibre's default library, or
 enter a comma-separated list (e.g. "Fiction, Nonfiction") to search
 several libraries on that server.
 
-You can also add several servers at once with Bulk Add, one per
-line:
+### Password-protected servers
+
+If a server asks for a login, type the Username and Password into
+the two boxes under the host/port row before clicking Test Server
+or Add Server. The plugin works with both login types servers use:
+Basic (Calibre-Web and most reverse proxies) and Digest (Calibre's
+built-in content server).
+
+- Test Server tells you whether the login was accepted. "401
+  Unauthorized" means the server needs a login (or rejected the one
+  you gave).
+- To add or change the login for servers already in the list, select
+  them, fill in the Username and Password boxes, and click "Set Login
+  for Selected". Leave the Username blank to clear a saved login.
+- Servers with a saved login show "(login: name)" in the list.
+  Retest Selected / Retest All use the saved login.
+
+Note: logins are saved in Calibre's plugin settings file in plain
+text, so only save credentials you are comfortable storing that way.
+
+### Adding several servers at once
+
+Bulk Add takes one server per line:
 
     192.168.1.100:8080
     10.0.0.50:8080
     books.example.com:443
 
-To specify library IDs in Bulk Add, append them after a pipe (|):
+Add library IDs after a pipe (|), and a login before the host as
+user:password@host:
 
     192.168.1.100:8080|Fiction,Nonfiction
-    10.0.0.50:8080|MyLibrary
+    admin:secret@192.168.1.101:8083
+    admin:secret@192.168.1.102:8083|MyLibrary
+
+Avoid "|" in a bulk-add password; use the single-server form
+instead.
 
 ---
 
@@ -54,7 +81,9 @@ To specify library IDs in Bulk Add, append them after a pipe (|):
 
 By default, a plain search (with no field prefix) only matches
 Title, Author, and Tags. It will not match against comments or
-other full-text fields, which keeps false positives down.
+other full-text fields, which keeps false positives down. Each word
+may match any of those three fields, so "bridge to terabithia
+katherine paterson" finds the book.
 
 To search a specific field, use one of these prefixes:
 
@@ -69,32 +98,13 @@ You can combine prefixes in a single search, for example:
 
 ---
 
-## Supported servers
-
-The plugin expects an Open Calibre server exposing an OPDS feed.
-It has been tested against these paths:
-
-    /opds/search/
-    /opds/search?q=
-    /search?q=
-
----
-
-## Folder structure
-
-    OpenCalibreStore/
-        __init__.py
-        store.py
-        config.py
-        network.py
-        opds.py
-        metadata.py
-        plugin-import-name.txt
-        README.md
-
----
-
 ## Troubleshooting
+
+### Test Server says "401 Unauthorized"
+
+The server needs a login. Enter the username and password and test
+again. If you already did, the server rejected them - check for
+typos.
 
 ### Server does not appear
 
@@ -105,28 +115,34 @@ Check that:
 - Your firewall allows access
 - The OPDS endpoint is enabled on the server
 
-You can sanity-check this by opening
-http://server-ip:port/opds in a browser - if that loads a feed,
-Calibre should be able to reach it too.
+You can sanity-check this by opening http://server-ip:port/opds in
+a browser - if that loads a feed (or asks for a login), Calibre
+should be able to reach it too.
 
 ### Search returns nothing
 
-Turn on debug logging in Calibre (Preferences -> Miscellaneous ->
-Debug device detection) and check the debug output for errors from
-this plugin.
+Calibre reports a search with no matching books as an error (HTTP
+404), which the plugin treats as "no results" for that library. Try
+a simpler search, and confirm the Library ID is spelled the way the
+server names it. Turn on debug logging in Calibre (start it with
+calibre-debug -g) to see each request and any errors.
+
+### "Show in Store" does nothing
+
+The plugin accepts all the argument layouts Calibre has used for
+this call, including the one affected by Calibre bug #2164586. If
+it still does nothing, start Calibre with calibre-debug -g and look
+for an "Opening store URL" line.
 
 ---
 
-## Development
-
-The plugin's source lives under
-calibre_plugins.open_calibre_store, with the work split across a
-few files:
+## Files
 
 - store.py - Calibre "Get Books" integration
-- network.py - HTTP communication with the server(s)
+- network.py - HTTP communication, login handling, search queries
 - opds.py - OPDS feed parsing
 - config.py - server configuration UI and storage
+- metadata.py - book metadata helpers
 
 ---
 

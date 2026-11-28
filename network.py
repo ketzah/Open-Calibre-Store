@@ -9,9 +9,10 @@ Handles communication with Calibre Content Server OPDS feeds.
 
 import json
 import re
+import shlex
+import urllib.error
 import urllib.request
 import urllib.parse
-import base64
 
 
 # Used whenever a server has no explicit library id(s) configured,
@@ -40,6 +41,85 @@ _FIELD_TOKEN_RE = re.compile(
 )
 
 
+def open_with_auth(
+    url,
+    username=None,
+    password=None,
+    timeout=30,
+    headers=None
+):
+
+    """
+    Open a URL, logging in if the server asks for it.
+
+    Calibre's own content server normally uses Digest auth over
+    plain HTTP, while Calibre-Web and most reverse proxies use
+    Basic auth. urllib answers whichever scheme the server's
+    401 challenge asks for, so both work with the same
+    username/password.
+    """
+
+    handlers = []
+
+    if username:
+
+        parts = urllib.parse.urlsplit(url)
+        base = f"{parts.scheme}://{parts.netloc}"
+
+        manager = (
+            urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        )
+
+        manager.add_password(
+            None,
+            base,
+            username,
+            password or ""
+        )
+
+        handlers = [
+            urllib.request.HTTPBasicAuthHandler(manager),
+            urllib.request.HTTPDigestAuthHandler(manager),
+        ]
+
+    opener = urllib.request.build_opener(*handlers)
+
+    request = urllib.request.Request(
+        url,
+        headers=headers or {}
+    )
+
+    return opener.open(request, timeout=timeout)
+
+
+def describe_error(err, has_credentials=False):
+
+    """
+    Turn an exception from open_with_auth into a short,
+    human-readable message.
+    """
+
+    if isinstance(err, urllib.error.HTTPError):
+
+        if err.code == 401:
+
+            if has_credentials:
+                return (
+                    "401 Unauthorized - the server rejected "
+                    "the username/password."
+                )
+
+            return (
+                "401 Unauthorized - this server requires a "
+                "login. Enter a username and password."
+            )
+
+        if err.code == 403:
+            return "403 Forbidden - access denied."
+
+    return str(err)
+
+
 def build_search_query(raw_query):
 
     """
@@ -57,17 +137,10 @@ def build_search_query(raw_query):
       tags:"...") so it only ever matches those three fields.
     """
 
-    # Calibre 9.14 can provide the store search query as bytes.
-    # The query parser below uses string regexes, so normalize it to
-    # text before doing any regex or string operations.
     if isinstance(raw_query, bytes):
-        raw_query = raw_query.decode("utf-8", errors="replace")
-    elif raw_query is None:
-        raw_query = ""
-    else:
-        raw_query = str(raw_query)
+        raw_query = raw_query.decode("utf-8", "replace")
 
-    raw_query = raw_query.strip()
+    raw_query = (raw_query or "").strip()
 
     if not raw_query:
         return raw_query
@@ -115,23 +188,32 @@ def build_search_query(raw_query):
 
         return " ".join(parts)
 
-    # No field prefixes given: pass the query through unchanged.
-    #
-    # Calibre's search grammar treats adjacent terms as AND, so a
-    # query such as:
-    #
-    #     dune frank herbert
-    #
-    # correctly means that all three terms must be present somewhere
-    # in the book metadata.  The previous implementation wrapped the
-    # entire query in exact-phrase field searches, producing:
-    #
-    #     (title:"dune frank herbert" or author:"dune frank herbert" ...)
-    #
-    # which does not match a book titled "Dune" by "Frank Herbert".
-    # It also caused the Content Server to return HTTP 404 when no
-    # books matched that exact phrase.
-    return raw_query
+    # No field prefixes given: split into individual words/phrases
+    # and require each one to appear in title, author, or tags (not
+    # necessarily the same field). Requiring the whole query inside
+    # one field would return nothing for a combined "title author"
+    # search, and Calibre reports "no results" as HTTP 404.
+    try:
+        terms = shlex.split(raw_query)
+    except ValueError:
+        terms = raw_query.split()
+
+    if not terms:
+        return raw_query
+
+    groups = []
+
+    for term in terms:
+
+        escaped = term.replace('"', '\\"')
+
+        groups.append(
+            f'(title:"{escaped}" '
+            f'or author:"{escaped}" '
+            f'or tags:"{escaped}")'
+        )
+
+    return " ".join(groups)
 
 
 class OpenCalibreClient:
@@ -202,44 +284,15 @@ class OpenCalibreClient:
         timeout=30
     ):
 
-        headers = {
-            "User-Agent":
-                "Calibre OpenCalibre Store"
-        }
-
-
-        if self.username:
-
-            token = base64.b64encode(
-                (
-                    self.username
-                    + ":"
-                    + self.password
-                ).encode()
-            ).decode()
-
-
-            headers[
-                "Authorization"
-            ] = (
-                "Basic "
-                + token
-            )
-
-
-        req = urllib.request.Request(
+        with open_with_auth(
             url,
-            headers=headers
-        )
-
-
-        with urllib.request.urlopen(
-            req,
-            timeout=timeout
+            self.username,
+            self.password,
+            timeout,
+            {"User-Agent": "Calibre OpenCalibre Store"}
         ) as response:
 
             return response.read()
-
 
 
     def search(
@@ -319,7 +372,10 @@ class OpenCalibreClient:
                     "Search failed for library",
                     library_id,
                     ":",
-                    err
+                    describe_error(
+                        err,
+                        bool(self.username)
+                    )
                 )
 
         return results
